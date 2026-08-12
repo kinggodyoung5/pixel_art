@@ -333,6 +333,41 @@
     background:#fff;
     margin:0 auto;
   }
+
+  /* 자유 그리기 모드 (디지털 색칠하기와 레이아웃 구조를 공유) */
+  #freeModeWrap{ width:100%; min-width:0; display:none; }
+  #freeDrawArea{
+    display:flex;
+    flex-wrap:wrap;
+    gap:20px;
+    align-items:flex-start;
+    justify-content:center;
+  }
+  #freeToolPanel{
+    flex:0 0 220px;
+    max-width:220px;
+    min-width:180px;
+  }
+  #freeGridOuter{
+    flex:1 1 480px;
+    min-width:260px;
+    display:flex;
+    justify-content:center;
+  }
+  #freeGridContainer{
+    display:grid;
+    gap:0;
+    border:2px solid var(--ink);
+    background:#fff;
+    margin:0 auto;
+  }
+  .free-cell{
+    border:0.5px solid #D9D6CC;
+    background:#fff;
+    padding:0;
+    cursor:pointer;
+    aspect-ratio:1/1;
+  }
   .cbtn{
     border:0.5px solid #D9D6CC;
     background:#fff;
@@ -441,6 +476,58 @@
     box-shadow:0 20px 50px rgba(0,0,0,0.4);
     background:#fff;
   }
+
+  /* 자유 그리기 모드 */
+  .free-field{ margin-bottom:14px; }
+  .free-field label{
+    display:block;
+    font-size:11px;
+    font-weight:700;
+    color:var(--muted);
+    letter-spacing:.3px;
+    margin-bottom:6px;
+    font-family:'IBM Plex Mono', monospace;
+  }
+  .free-size-row{ display:flex; align-items:center; gap:6px; }
+  .free-size-row input[type="number"]{
+    width:100%;
+    padding:8px 6px;
+    border:1px solid var(--panel-border);
+    border-radius:8px;
+    font-family:'IBM Plex Mono', monospace;
+    font-size:13px;
+    background:#FCFBF8;
+    text-align:center;
+  }
+  .free-size-row span{ font-size:12px; color:var(--muted); }
+  .free-picker-row{ display:flex; align-items:center; gap:8px; }
+  .free-picker-row input[type="color"]{
+    width:44px; height:36px;
+    border:1.5px solid var(--panel-border);
+    border-radius:8px;
+    padding:2px;
+    cursor:pointer;
+    background:#FCFBF8;
+  }
+  .free-current-swatch{
+    flex:1;
+    height:36px;
+    border-radius:8px;
+    border:2px solid var(--ink);
+  }
+  .recent-colors{
+    display:flex;
+    flex-wrap:wrap;
+    gap:5px;
+    margin-top:8px;
+  }
+  .recent-swatch{
+    width:22px; height:22px;
+    border-radius:5px;
+    border:1.5px solid transparent;
+    cursor:pointer;
+  }
+  .recent-swatch.selected{ border-color:var(--ink); transform:scale(1.1); }
 </style>
 </head>
 <body>
@@ -457,6 +544,7 @@
   <div class="tabbar">
     <button class="tab-btn active" id="tabPrintBtn">🖨 학습지로 출력</button>
     <button class="tab-btn" id="tabColorBtn">🎨 디지털 색칠하기</button>
+    <button class="tab-btn" id="tabFreeBtn">✏️ 자유 그리기</button>
   </div>
 
   <div class="layout">
@@ -538,6 +626,34 @@
           </div>
           <div id="colorGridOuter">
             <div id="colorGridContainer"></div>
+          </div>
+        </div>
+      </div>
+      <div id="freeModeWrap">
+        <div id="freeDrawArea">
+          <div id="freeToolPanel">
+            <div class="free-field">
+              <label>격자 크기</label>
+              <div class="free-size-row">
+                <input type="number" id="freeColsInput" min="4" max="60" value="16">
+                <span>x</span>
+                <input type="number" id="freeRowsInput" min="4" max="60" value="16">
+              </div>
+              <button class="secondary" id="freeApplyBtn" style="margin-top:8px;">새 캔버스 만들기</button>
+            </div>
+            <div class="free-field">
+              <label>색상 선택</label>
+              <div class="free-picker-row">
+                <input type="color" id="freeColorPicker" value="#E53935">
+                <div class="free-current-swatch" id="freeCurrentSwatch" style="background:#E53935;"></div>
+              </div>
+              <div class="recent-colors" id="recentColors"></div>
+            </div>
+            <button class="tool-eraser" id="freeEraserBtn" style="width:100%;">🧹 지우개</button>
+            <button class="secondary" id="freeResetBtn" style="margin-top:10px;">전체 지우기</button>
+          </div>
+          <div id="freeGridOuter">
+            <div id="freeGridContainer"></div>
           </div>
         </div>
       </div>
@@ -669,24 +785,43 @@ document.getElementById('eraserBtn').addEventListener('click', ()=>{
 /* ---------- 탭 전환 ---------- */
 const tabPrintBtn = document.getElementById('tabPrintBtn');
 const tabColorBtn = document.getElementById('tabColorBtn');
+const tabFreeBtn = document.getElementById('tabFreeBtn');
 const canvasWrap = document.getElementById('canvasWrap');
 const colorModeWrap = document.getElementById('colorModeWrap');
-let activeMode = 'print'; // 'print'(16색 고정) | 'digital'(이미지별 적응형) - 완성 미리보기가 이 값을 따라감
+const freeModeWrap = document.getElementById('freeModeWrap');
+let activeMode = 'print'; // 'print'(16색 고정) | 'digital'(이미지별 적응형) | 'free'(자유 그리기) - 완성 미리보기가 이 값을 따라감
+
+function hideAllModeWraps(){
+  canvasWrap.style.display='none';
+  colorModeWrap.style.display='none';
+  freeModeWrap.style.display='none';
+  [tabPrintBtn, tabColorBtn, tabFreeBtn].forEach(b=>b.classList.remove('active'));
+}
 
 tabPrintBtn.addEventListener('click', ()=>{
-  tabPrintBtn.classList.add('active'); tabColorBtn.classList.remove('active');
-  canvasWrap.style.display='block'; colorModeWrap.style.display='none';
+  hideAllModeWraps();
+  tabPrintBtn.classList.add('active');
+  canvasWrap.style.display='block';
   activeMode = 'print';
   renderPencilCase(PALETTE_PRINT);
   if(lastGridPrint) renderSolvedThumb();
 });
 tabColorBtn.addEventListener('click', ()=>{
-  tabColorBtn.classList.add('active'); tabPrintBtn.classList.remove('active');
-  canvasWrap.style.display='none'; colorModeWrap.style.display='block';
+  hideAllModeWraps();
+  tabColorBtn.classList.add('active');
+  colorModeWrap.style.display='block';
   activeMode = 'digital';
   if(lastGridDigital) renderPencilCase(lastGridDigital.palette);
   if(lastGridDigital) renderSolvedThumb();
   fitColorGrid(); // 탭 전환 시 그리드가 화면에 맞게 다시 계산되도록
+});
+tabFreeBtn.addEventListener('click', ()=>{
+  hideAllModeWraps();
+  tabFreeBtn.classList.add('active');
+  freeModeWrap.style.display='block';
+  activeMode = 'free';
+  if(!freeGrid) buildFreeGrid(16,16);
+  fitFreeGrid();
 });
 
 /* ---------- 상태 ---------- */
@@ -1426,6 +1561,144 @@ downloadBtn.addEventListener('click', ()=>{
     URL.revokeObjectURL(url);
   }, 'image/png');
 });
+
+/* ---------- 자유 그리기 모드 ----------
+   고정/적응형 팔레트 대신 컬러피커로 아무 색이나 골라 빈 격자에 칠하는 모드.
+   드래그 색칠/지우개/초기화/화면 꽉 채우는 크기 계산은 디지털 색칠하기의
+   로직(paintCellByElement, fitColorGrid 등)과 동일한 패턴을 그대로 재사용한다. */
+const freeGridContainer = document.getElementById('freeGridContainer');
+const freeColsInput = document.getElementById('freeColsInput');
+const freeRowsInput = document.getElementById('freeRowsInput');
+const freeColorPicker = document.getElementById('freeColorPicker');
+const freeCurrentSwatch = document.getElementById('freeCurrentSwatch');
+const recentColorsEl = document.getElementById('recentColors');
+
+let freeGrid = null;        // {cols, rows, cells: Array<hex|null>}
+let freeSelectedColor = freeColorPicker.value;
+let freeToolIsEraser = false;
+let recentColors = [];      // 최근 사용 색상 (최대 10개, 최신순)
+
+function buildFreeGrid(cols, rows){
+  cols = Math.max(4, Math.min(60, cols|0 || 16));
+  rows = Math.max(4, Math.min(60, rows|0 || 16));
+  freeGrid = { cols, rows, cells: new Array(cols*rows).fill(null) };
+  freeColsInput.value = cols;
+  freeRowsInput.value = rows;
+  renderFreeGrid();
+}
+
+function renderFreeGrid(){
+  const g = freeGrid;
+  freeGridContainer.innerHTML = '';
+  // minmax(0,1fr): 디지털 색칠하기와 동일한 이유로, 트랙이 콘텐츠 때문에
+  // 지정 폭보다 넓어져 프레임을 뚫고 나가는 것을 방지한다.
+  freeGridContainer.style.gridTemplateColumns = `repeat(${g.cols}, minmax(0, 1fr))`;
+  for(let i=0;i<g.cells.length;i++){
+    const cell = document.createElement('div');
+    cell.className = 'free-cell';
+    cell.dataset.i = i;
+    if(g.cells[i]) cell.style.background = g.cells[i];
+    freeGridContainer.appendChild(cell);
+  }
+  fitFreeGrid();
+}
+
+/* 그리드 전체가 스크롤 없이 한 화면에 들어오도록 칸 크기(px)를 계산 - fitColorGrid와 동일 패턴 */
+function fitFreeGrid(){
+  const g = freeGrid;
+  if(!g) return;
+  const outer = document.getElementById('freeGridOuter');
+  const availW = Math.min(900, (outer.clientWidth || 480) - 4);
+  const availH = Math.max(280, window.innerHeight * 0.78);
+  const cell = Math.max(10, Math.floor(Math.min(availW / g.cols, availH / g.rows)));
+  freeGridContainer.style.width = (cell * g.cols) + 'px';
+}
+window.addEventListener('resize', ()=>{ if(freeGrid && activeMode==='free') fitFreeGrid(); });
+
+function addRecentColor(hex){
+  recentColors = recentColors.filter(c=>c!==hex);
+  recentColors.unshift(hex);
+  if(recentColors.length>10) recentColors.length = 10;
+  renderRecentColors();
+}
+function renderRecentColors(){
+  recentColorsEl.innerHTML = '';
+  recentColors.forEach(hex=>{
+    const sw = document.createElement('div');
+    sw.className = 'recent-swatch' + (hex===freeSelectedColor && !freeToolIsEraser ? ' selected' : '');
+    sw.style.background = hex;
+    sw.addEventListener('click', ()=>{
+      freeSelectedColor = hex;
+      freeColorPicker.value = hex;
+      freeToolIsEraser = false;
+      freeCurrentSwatch.style.background = hex;
+      freeEraserBtn.classList.remove('selected');
+      renderRecentColors();
+    });
+    recentColorsEl.appendChild(sw);
+  });
+}
+
+freeColorPicker.addEventListener('input', ()=>{
+  freeSelectedColor = freeColorPicker.value;
+  freeToolIsEraser = false;
+  freeCurrentSwatch.style.background = freeSelectedColor;
+  freeEraserBtn.classList.remove('selected');
+});
+freeColorPicker.addEventListener('change', ()=> addRecentColor(freeColorPicker.value));
+
+const freeEraserBtn = document.getElementById('freeEraserBtn');
+freeEraserBtn.addEventListener('click', ()=>{
+  freeToolIsEraser = true;
+  freeEraserBtn.classList.add('selected');
+  renderRecentColors();
+});
+
+document.getElementById('freeApplyBtn').addEventListener('click', ()=>{
+  buildFreeGrid(parseInt(freeColsInput.value,10), parseInt(freeRowsInput.value,10));
+});
+document.getElementById('freeResetBtn').addEventListener('click', ()=>{
+  if(!freeGrid) return;
+  freeGrid.cells.fill(null);
+  renderFreeGrid();
+});
+
+let isFreePainting = false;
+let lastFreePaintedIndex = -1;
+function paintFreeCellByElement(el){
+  if(!el || !el.classList.contains('free-cell')) return;
+  const i = parseInt(el.dataset.i, 10);
+  if(i === lastFreePaintedIndex) return;
+  lastFreePaintedIndex = i;
+  if(freeToolIsEraser){
+    freeGrid.cells[i] = null;
+    el.style.background = '';
+  } else {
+    freeGrid.cells[i] = freeSelectedColor;
+    el.style.background = freeSelectedColor;
+  }
+}
+
+freeGridContainer.style.touchAction = 'none';
+freeGridContainer.addEventListener('pointerdown', (e)=>{
+  const el = e.target.closest('.free-cell');
+  if(!el) return;
+  isFreePainting = true;
+  lastFreePaintedIndex = -1;
+  if(!freeToolIsEraser) addRecentColor(freeSelectedColor);
+  paintFreeCellByElement(el);
+  freeGridContainer.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+freeGridContainer.addEventListener('pointermove', (e)=>{
+  if(!isFreePainting) return;
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  paintFreeCellByElement(el);
+});
+function stopFreePainting(){ isFreePainting = false; lastFreePaintedIndex = -1; }
+freeGridContainer.addEventListener('pointerup', stopFreePainting);
+freeGridContainer.addEventListener('pointercancel', stopFreePainting);
+freeGridContainer.addEventListener('pointerleave', stopFreePainting);
 
 /* 초기 안내 문구 */
 (function initPlaceholder(){
