@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>색상 알고리즘 진단 도구 (dev only)</title>
+<style>
+  :root{
+    --paper:#F7F5EF; --ink:#242327; --line:#DAD6C9; --panel:#FFFFFF;
+    --panel-border:#E7E3D6; --muted:#8B877C; --accent:#E53935; --ok:#2E7D32; --bad:#C62828;
+  }
+  *{box-sizing:border-box;}
+  body{ margin:0; background:var(--paper); color:var(--ink); font-family:'Segoe UI',sans-serif; padding:24px; }
+  .page{ max-width:1000px; margin:0 auto; }
+  h1{ font-size:22px; margin:0 0 4px; }
+  .warn{
+    background:#FDEDED; border:1px solid var(--accent); color:var(--accent);
+    border-radius:8px; padding:10px 14px; font-size:13px; font-weight:600; margin-bottom:18px;
+  }
+  .tabbar{ display:flex; gap:8px; margin-bottom:16px; }
+  .tab-btn{
+    padding:9px 16px; border:1.5px solid var(--panel-border); background:var(--panel);
+    border-radius:8px; cursor:pointer; font-weight:700; font-size:13px; color:var(--muted);
+  }
+  .tab-btn.active{ border-color:var(--ink); background:var(--ink); color:#fff; }
+  .panel{
+    background:var(--panel); border:1px solid var(--panel-border); border-radius:12px;
+    padding:20px; display:none;
+  }
+  .panel.active{ display:block; }
+  .row{ display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end; margin-bottom:16px; }
+  .field label{ display:block; font-size:12px; font-weight:700; color:var(--muted); margin-bottom:6px; }
+  input[type="file"], input[type="color"], input[type="number"], input[type="range"]{ font-size:13px; }
+  input[type="text"]{ padding:7px 10px; border:1px solid var(--panel-border); border-radius:6px; font-size:13px; }
+  button.run{
+    padding:9px 18px; border:none; border-radius:8px; background:var(--ink); color:#fff;
+    font-weight:700; font-size:13px; cursor:pointer;
+  }
+  button.run:disabled{ background:#C9C4B4; cursor:not-allowed; }
+  table{ border-collapse:collapse; width:100%; font-size:13px; margin-top:10px; }
+  th,td{ border:1px solid var(--panel-border); padding:6px 10px; text-align:left; }
+  th{ background:#FCFBF8; font-size:11px; color:var(--muted); }
+  .swatch{ display:inline-block; width:14px; height:14px; border-radius:3px; vertical-align:-2px; border:1px solid rgba(0,0,0,.15); margin-right:6px; }
+  .pass{ color:var(--ok); font-weight:700; }
+  .fail{ color:var(--bad); font-weight:700; }
+  .canvases{ display:flex; gap:16px; flex-wrap:wrap; margin-top:14px; }
+  .canvases figure{ margin:0; text-align:center; }
+  .canvases canvas{ border:1px solid var(--panel-border); background:#fff; image-rendering:pixelated; max-width:320px; }
+  .canvases figcaption{ font-size:12px; color:var(--muted); margin-top:6px; }
+  .metric{
+    display:inline-block; background:#FCFBF8; border:1px solid var(--panel-border);
+    border-radius:8px; padding:10px 16px; margin-right:10px; margin-top:10px;
+  }
+  .metric b{ display:block; font-size:20px; }
+  .metric span{ font-size:11px; color:var(--muted); }
+  #status{ font-size:12px; color:var(--muted); margin-top:8px; }
+  iframe{ display:none; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>🔬 색상 알고리즘 진단 도구</h1>
+  <div class="warn">
+    개발/점검 전용 도구입니다. 학교에 배포하는 <code>pixelart_studio.html</code>에는 포함되지 않고,
+    이 파일 자체도 절대 배포하지 마세요. 옆 폴더의 pixelart_studio.html을 iframe으로 불러와
+    거기 정의된 알고리즘 함수를 그대로 재사용합니다(로직을 복사하지 않으므로 항상 실제 배포본과 동일하게 동작합니다).
+  </div>
+
+  <div class="tabbar">
+    <button class="tab-btn active" data-tab="stability">📷 이미지 안정성 진단</button>
+    <button class="tab-btn" data-tab="stress">🎨 색상 스트레스 테스트</button>
+    <button class="tab-btn" data-tab="regression">✅ 회귀 테스트</button>
+  </div>
+
+  <!-- 이미지 안정성 진단 -->
+  <div class="panel active" id="panel-stability">
+    <p style="font-size:13px;color:var(--muted);margin-top:0;">
+      테스트하려는 사진을 올리면, 같은 이미지에 미세한 노이즈(±15 정도, 사진 압축/그라데이션 수준)를 준 뒤
+      다시 분류해서 원래 결과와 얼마나 달라지는지 비교합니다. 많이 달라질수록 "이 사진은 불안정하다"는 뜻입니다.
+    </p>
+    <div class="row">
+      <div class="field">
+        <label>1. 테스트 이미지</label>
+        <input type="file" id="stabFile" accept="image/*">
+      </div>
+      <div class="field">
+        <label>2. 가로 칸 수 (<span id="stabColsLabel">30</span>)</label>
+        <input type="range" id="stabCols" min="10" max="50" step="1" value="30">
+      </div>
+      <button class="run" id="stabRunBtn" disabled>진단 실행</button>
+    </div>
+    <div id="stabStatus" style="font-size:12px;color:var(--muted);"></div>
+    <div id="stabResult"></div>
+  </div>
+
+  <!-- 색상 스트레스 테스트 -->
+  <div class="panel" id="panel-stress">
+    <p style="font-size:13px;color:var(--muted);margin-top:0;">
+      색 하나를 고르고 노이즈 폭을 정하면, 그 색에 무작위 노이즈를 준 샘플 300개를 실제 분류 알고리즘에 돌려서
+      결과가 얼마나 한 가지 색으로 모이는지(안정적) / 여러 색으로 흩어지는지(불안정) 보여줍니다.
+      사진 없이도 특정 색 좌표만으로 빠르게 확인할 때 씁니다.
+    </p>
+    <div class="row">
+      <div class="field">
+        <label>기준 색상</label>
+        <input type="color" id="stressColor" value="#E8DEC8">
+      </div>
+      <div class="field">
+        <label>노이즈 폭 (± <span id="stressNoiseLabel">18</span>)</label>
+        <input type="range" id="stressNoise" min="0" max="50" step="1" value="18">
+      </div>
+      <button class="run" id="stressRunBtn" disabled>300개 샘플 테스트</button>
+    </div>
+    <div id="stressResult"></div>
+  </div>
+
+  <!-- 회귀 테스트 -->
+  <div class="panel" id="panel-regression">
+    <p style="font-size:13px;color:var(--muted);margin-top:0;">
+      지금까지 다듬으면서 검증했던 대표 색상들(사자 갈기, 순색, 아이보리 하이라이트 등)이
+      알고리즘을 고친 뒤에도 여전히 같은 색으로 분류되는지 한 번에 확인합니다.
+      classifyPixel 자체만 테스트합니다(배경 감지·칸 집계는 포함 안 함).
+    </p>
+    <button class="run" id="regressRunBtn" disabled>회귀 테스트 실행</button>
+    <div id="regressResult"></div>
+  </div>
+
+  <div id="status"></div>
+</div>
+
+<iframe id="algoFrame"></iframe>
+
+<script>
+let algo = null;
+
+document.getElementById('algoFrame').addEventListener('load', () => {
+  const win = document.getElementById('algoFrame').contentWindow;
+  if(!win.classifyPixel || !win.PALETTE_PRINT){
+    document.getElementById('status').textContent =
+      '⚠️ ../pixelart_studio.html에서 알고리즘 함수를 찾지 못했습니다. 로컬 서버로 열었는지 확인하세요 (file://로 열면 iframe 접근이 막힐 수 있습니다).';
+    return;
+  }
+  algo = {
+    win,
+    classifyPixel: win.classifyPixel,
+    PALETTE_PRINT: win.PALETTE_PRINT,
+    rgbToHsl: win.rgbToHsl,
+    hexToRgb: win.hexToRgb,
+    prepareWorkingImage: win.prepareWorkingImage,
+    aggregateGrid: win.aggregateGrid,
+  };
+  document.getElementById('status').textContent =
+    '✅ pixelart_studio.html의 실제 알고리즘을 불러왔습니다. (팔레트 ' + algo.PALETTE_PRINT.length + '색)';
+  document.getElementById('stabRunBtn').disabled = false;
+  document.getElementById('stressRunBtn').disabled = false;
+  document.getElementById('regressRunBtn').disabled = false;
+});
+// 캐시버스터를 붙여 항상 최신 pixelart_studio.html을 불러온다 (이 도구는 "지금 배포판이
+// 어떻게 동작하는가"를 확인하는 게 목적이라 오래된 캐시본을 테스트하면 의미가 없다)
+document.getElementById('algoFrame').src = '../pixelart_studio.html?t=' + Date.now();
+
+/* ---------- 탭 ---------- */
+document.querySelectorAll('.tab-btn').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('panel-'+btn.dataset.tab).classList.add('active');
+  });
+});
+
+/* ---------- 이미지 안정성 진단 ---------- */
+let stabImg = null;
+const stabFile = document.getElementById('stabFile');
+const stabCols = document.getElementById('stabCols');
+const stabColsLabel = document.getElementById('stabColsLabel');
+stabCols.addEventListener('input', ()=> stabColsLabel.textContent = stabCols.value);
+
+stabFile.addEventListener('change', (e)=>{
+  const file = e.target.files[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev)=>{
+    const img = new Image();
+    img.onload = ()=>{ stabImg = img; document.getElementById('stabStatus').textContent = '이미지 로드 완료: ' + img.width + 'x' + img.height; };
+    img.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+function jitterData(data, amount){
+  const out = new Uint8ClampedArray(data.length);
+  for(let i=0;i<data.length;i+=4){
+    out[i]   = data[i]   + Math.round((Math.random()-0.5)*amount*2);
+    out[i+1] = data[i+1] + Math.round((Math.random()-0.5)*amount*2);
+    out[i+2] = data[i+2] + Math.round((Math.random()-0.5)*amount*2);
+    out[i+3] = data[i+3];
+  }
+  return out;
+}
+
+function paintCellsToCanvas(canvas, cols, rows, cells, palette){
+  const cellPx = Math.max(4, Math.floor(320/Math.max(cols,rows)));
+  canvas.width = cols*cellPx; canvas.height = rows*cellPx;
+  const cx = canvas.getContext('2d');
+  cx.fillStyle = '#fff'; cx.fillRect(0,0,canvas.width,canvas.height);
+  for(let i=0;i<cells.length;i++){
+    const idx = cells[i];
+    if(idx<0) continue;
+    const gx = i % cols, gy = (i / cols) | 0;
+    cx.fillStyle = palette[idx].hex;
+    cx.fillRect(gx*cellPx, gy*cellPx, cellPx, cellPx);
+  }
+}
+
+function tallyCells(cells, palette){
+  const t = {};
+  cells.forEach(c=>{ if(c>=0){ const n=palette[c].name; t[n]=(t[n]||0)+1; } });
+  return t;
+}
+
+document.getElementById('stabRunBtn').addEventListener('click', ()=>{
+  if(!algo || !stabImg) return;
+  const cols = parseInt(stabCols.value,10);
+  const palette = algo.PALETTE_PRINT;
+
+  const work = algo.prepareWorkingImage(stabImg);
+  const cache1 = new Map();
+  const gridOriginal = algo.aggregateGrid(work.data, work.sw, work.sh, work.bgMask, cols, palette.length, palette.edgeIndices, (r,g,b)=>algo.classifyPixel(r,g,b,palette,cache1));
+
+  const jittered = jitterData(work.data, 15);
+  const cache2 = new Map();
+  const gridJittered = algo.aggregateGrid(jittered, work.sw, work.sh, work.bgMask, cols, palette.length, palette.edgeIndices, (r,g,b)=>algo.classifyPixel(r,g,b,palette,cache2));
+
+  let changed = 0, colorable = 0;
+  for(let i=0;i<gridOriginal.cells.length;i++){
+    const a = gridOriginal.cells[i], b = gridJittered.cells[i];
+    if(a>=0 || b>=0) colorable++;
+    if(a!==b) changed++;
+  }
+  const stabilityPct = colorable ? (100*(colorable-changed)/colorable).toFixed(1) : '100.0';
+
+  const canvasA = document.createElement('canvas');
+  const canvasB = document.createElement('canvas');
+  paintCellsToCanvas(canvasA, gridOriginal.cols, gridOriginal.rows, gridOriginal.cells, palette);
+  paintCellsToCanvas(canvasB, gridJittered.cols, gridJittered.rows, gridJittered.cells, palette);
+
+  const tallyA = tallyCells(gridOriginal.cells, palette);
+  const tallyB = tallyCells(gridJittered.cells, palette);
+  const allColors = [...new Set([...Object.keys(tallyA), ...Object.keys(tallyB)])];
+
+  const result = document.getElementById('stabResult');
+  result.innerHTML = `
+    <div class="metric"><b>${stabilityPct}%</b><span>안정도 (노이즈에도 안 바뀐 칸 비율)</span></div>
+    <div class="metric"><b>${changed} / ${colorable}</b><span>노이즈로 색이 바뀐 칸 수</span></div>
+    <div class="metric"><b>${allColors.length}</b><span>사용된 색상 수</span></div>
+    <div class="canvases">
+      <figure><canvas></canvas></figure>
+      <figure><canvas></canvas></figure>
+    </div>
+    <table>
+      <tr><th>색상</th><th>원본</th><th>노이즈 재실행</th></tr>
+      ${allColors.map(name=>{
+        const p = palette.find(p=>p.name===name);
+        return `<tr><td><span class="swatch" style="background:${p.hex}"></span>${name}</td><td>${tallyA[name]||0}</td><td>${tallyB[name]||0}</td></tr>`;
+      }).join('')}
+    </table>
+  `;
+  const figs = result.querySelectorAll('.canvases figure');
+  figs[0].querySelector('canvas').replaceWith(canvasA);
+  figs[1].querySelector('canvas').replaceWith(canvasB);
+  const capA = document.createElement('figcaption'); capA.textContent = '원본 분류 결과';
+  const capB = document.createElement('figcaption'); capB.textContent = '노이즈 재실행 결과';
+  figs[0].appendChild(capA);
+  figs[1].appendChild(capB);
+});
+
+/* ---------- 색상 스트레스 테스트 ---------- */
+const stressColor = document.getElementById('stressColor');
+const stressNoise = document.getElementById('stressNoise');
+const stressNoiseLabel = document.getElementById('stressNoiseLabel');
+stressNoise.addEventListener('input', ()=> stressNoiseLabel.textContent = stressNoise.value);
+
+document.getElementById('stressRunBtn').addEventListener('click', ()=>{
+  if(!algo) return;
+  const [br,bg,bb] = algo.hexToRgb(stressColor.value);
+  const amount = parseInt(stressNoise.value,10);
+  const palette = algo.PALETTE_PRINT;
+  const tally = {};
+  const N = 300;
+  for(let i=0;i<N;i++){
+    const r = Math.max(0,Math.min(255, br + Math.round((Math.random()-0.5)*amount*2)));
+    const g = Math.max(0,Math.min(255, bg + Math.round((Math.random()-0.5)*amount*2)));
+    const b = Math.max(0,Math.min(255, bb + Math.round((Math.random()-0.5)*amount*2)));
+    const idx = algo.classifyPixel(r,g,b,palette,new Map());
+    const name = idx>=0 ? palette[idx].name : '흰색(빈칸)';
+    tally[name] = (tally[name]||0)+1;
+  }
+  const sorted = Object.entries(tally).sort((a,b)=>b[1]-a[1]);
+  const topPct = (100*sorted[0][1]/N).toFixed(1);
+  const result = document.getElementById('stressResult');
+  result.innerHTML = `
+    <div class="metric"><b>${topPct}%</b><span>가장 많이 나온 색(${sorted[0][0]})의 비율 - 100%면 완전히 안정적</span></div>
+    <div class="metric"><b>${sorted.length}</b><span>흩어진 색상 종류 수</span></div>
+    <table>
+      <tr><th>색상</th><th>횟수</th><th>비율</th></tr>
+      ${sorted.map(([name,count])=>{
+        const p = palette.find(p=>p.name===name);
+        const sw = p ? `<span class="swatch" style="background:${p.hex}"></span>` : '<span class="swatch" style="background:#fff;border-color:#999"></span>';
+        return `<tr><td>${sw}${name}</td><td>${count}</td><td>${(100*count/N).toFixed(1)}%</td></tr>`;
+      }).join('')}
+    </table>
+  `;
+});
+
+/* ---------- 회귀 테스트 ---------- */
+const REGRESSION_CASES = [
+  {name:'갈기_초콜릿브라운', rgb:[139,69,19], expected:'갈색'},
+  {name:'갈기_시에나', rgb:[160,82,45], expected:'갈색'},
+  {name:'갈기_어두운캐러멜', rgb:[176,101,42], expected:'갈색'},
+  {name:'순수빨강', rgb:[229,57,53], expected:'빨강'},
+  {name:'밝은주황', rgb:[251,140,0], expected:'주황'},
+  {name:'순수노랑', rgb:[253,216,53], expected:'노랑'},
+  {name:'살구색', rgb:[255,171,145], expected:'살구색'},
+  {name:'아이보리_밝은하이라이트', rgb:[250,235,210], expected:'흰색(빈칸)'},
+  {name:'검정', rgb:[20,20,20], expected:'검정'},
+  {name:'회색', rgb:[150,150,150], expected:'회색'},
+  {name:'초록', rgb:[50,140,50], expected:'초록'},
+  {name:'파랑', rgb:[30,100,200], expected:'파랑'},
+  {name:'보라', rgb:[140,60,180], expected:'보라'},
+  {name:'분홍', rgb:[240,100,150], expected:'분홍'},
+];
+
+document.getElementById('regressRunBtn').addEventListener('click', ()=>{
+  if(!algo) return;
+  const palette = algo.PALETTE_PRINT;
+  let passCount = 0;
+  const rows = REGRESSION_CASES.map(tc=>{
+    const [r,g,b] = tc.rgb;
+    const idx = algo.classifyPixel(r,g,b,palette,new Map());
+    const actual = idx>=0 ? palette[idx].name : '흰색(빈칸)';
+    const pass = actual === tc.expected;
+    if(pass) passCount++;
+    return `<tr>
+      <td><span class="swatch" style="background:rgb(${r},${g},${b})"></span>${tc.name}</td>
+      <td>${tc.rgb.join(', ')}</td>
+      <td>${tc.expected}</td>
+      <td>${actual}</td>
+      <td class="${pass?'pass':'fail'}">${pass?'✅ PASS':'❌ FAIL'}</td>
+    </tr>`;
+  }).join('');
+  const result = document.getElementById('regressResult');
+  result.innerHTML = `
+    <div class="metric"><b>${passCount} / ${REGRESSION_CASES.length}</b><span>통과</span></div>
+    <table>
+      <tr><th>케이스</th><th>RGB</th><th>기대값</th><th>실제값</th><th>결과</th></tr>
+      ${rows}
+    </table>
+  `;
+});
+</script>
+</body>
+</html>
