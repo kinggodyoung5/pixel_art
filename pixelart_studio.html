@@ -1300,10 +1300,57 @@ function getAdaptivePaletteCached(img, work, maxColors){
   return result;
 }
 
+/* 인쇄용 학습지 여백 자르기: 디지털 색칠하기(cropToContent)처럼 배경 테두리를
+   지우되, 여기서는 두 가지를 다르게 한다.
+   1) 완전히 타이트하게 자르지 않고 최종 테두리에 PRINT_CROP_PADDING칸만큼
+      여백을 남긴다 - 학습지가 종이 가장자리에 바로 붙어 답답해 보이지 않게.
+   2) 잘라낸 결과가 원래 이미지 비율보다 훨씬 길쭉해지면(세로로 가는 그림의
+      좌우 여백이 통째로 사라지는 등) 자르지 않고 원본 그리드를 그대로 쓴다.
+      정사각형일 필요는 없지만, 학습지가 한쪽으로 지나치게 가늘어지는 건 부자연스럽다. */
+const PRINT_CROP_PADDING = 3;
+const PRINT_CROP_MAX_ASPECT = 3; // 긴 변이 짧은 변의 3배를 넘으면 자르지 않음
+
+function cropToContentForPrint(grid, padding, maxAspect){
+  const {cols, rows, cells} = grid;
+  let minX = cols, maxX = -1, minY = rows, maxY = -1;
+  for(let y=0; y<rows; y++){
+    for(let x=0; x<cols; x++){
+      if(cells[y*cols+x] >= 0){
+        if(x < minX) minX = x;
+        if(x > maxX) maxX = x;
+        if(y < minY) minY = y;
+        if(y > maxY) maxY = y;
+      }
+    }
+  }
+  if(maxX < 0) return grid; // 전부 배경 - 자를 게 없음
+
+  minX = Math.max(0, minX - padding);
+  maxX = Math.min(cols - 1, maxX + padding);
+  minY = Math.max(0, minY - padding);
+  maxY = Math.min(rows - 1, maxY + padding);
+
+  const newCols = maxX - minX + 1;
+  const newRows = maxY - minY + 1;
+  if(newCols === cols && newRows === rows) return grid; // 잘라낼 여백이 없음
+
+  const aspect = Math.max(newCols / newRows, newRows / newCols);
+  if(aspect > maxAspect) return grid; // 너무 길쭉해지므로 원본 비율 유지
+
+  const newCells = new Array(newCols * newRows);
+  for(let y=0; y<newRows; y++){
+    for(let x=0; x<newCols; x++){
+      newCells[y*newCols+x] = cells[(y+minY)*cols + (x+minX)];
+    }
+  }
+  return Object.assign({}, grid, {cols:newCols, rows:newRows, cells:newCells});
+}
+
 function processImage(img, cols, palette, cache){
   const {data, sw, sh, bgMask} = getWorkingImageCached(img);
   const classifyFn = (r,g,b) => classifyPixel(r,g,b,palette,cache);
-  return aggregateGrid(data, sw, sh, bgMask, cols, palette.length, palette.edgeIndices, classifyFn);
+  const grid = aggregateGrid(data, sw, sh, bgMask, cols, palette.length, palette.edgeIndices, classifyFn);
+  return cropToContentForPrint(grid, PRINT_CROP_PADDING, PRINT_CROP_MAX_ASPECT);
 }
 
 /* ---------- 적응형 팔레트 (디지털 색칠하기 전용) ----------
