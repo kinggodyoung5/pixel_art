@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>픽셀화 A/B 비교 — 개발용</title>
+<style>
+  :root{ --line:#ddd; --muted:#666; --bg:#fff; --fg:#111; --panel:#f7f7f8; }
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;font:14px/1.5 system-ui,'Malgun Gothic',sans-serif;background:var(--bg);color:var(--fg)}
+  h1{font-size:18px;margin:0 0 4px}
+  .sub{color:var(--muted);margin:0 0 16px}
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;background:var(--panel);
+       border:1px solid var(--line);border-radius:8px;margin-bottom:16px}
+  .bar label{display:flex;gap:6px;align-items:center;white-space:nowrap}
+  input[type=number]{width:64px}
+  button{padding:6px 12px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  button.primary{background:#111;color:#fff;border-color:#111}
+  #params{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;
+          padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:16px}
+  #params label{display:flex;justify-content:space-between;gap:8px;font-size:12px}
+  #params input{width:80px}
+  table{border-collapse:collapse;margin:12px 0;font-size:12px}
+  th,td{border:1px solid var(--line);padding:4px 8px;text-align:right}
+  th:first-child,td:first-child{text-align:left}
+  .better{background:#e7f6ea;font-weight:600}
+  .worse{background:#fdecec}
+  #out{overflow:auto}
+  #status{color:var(--muted);font-size:12px}
+  iframe{display:none}
+</style>
+</head>
+<body>
+<h1>픽셀화 A/B 비교</h1>
+<p class="sub">
+  같은 이미지를 v1(개선 전)과 v2(개선 후) 알고리즘으로 각각 돌려 나란히 그린다.
+  <code>pixelart_studio.html</code>을 iframe으로 불러 <b>실제 배포되는 코드 그대로</b> 호출하므로
+  이 페이지에는 알고리즘 사본이 없다. 반드시 <code>http://localhost:8765/dev-tools/ab-lab.html</code>로 열 것
+  (<code>file://</code>로 열면 iframe 접근이 막힌다).
+</p>
+
+<div class="bar">
+  <label>이미지
+    <select id="imgSel"></select>
+  </label>
+  <label>칸 수 <input type="number" id="cols" value="40" min="10" max="50"></label>
+  <label>팔레트
+    <select id="palSel">
+      <option value="print">고정 16색 (학습지)</option>
+      <option value="adaptive">적응형 20색 (디지털 색칠)</option>
+    </select>
+  </label>
+  <button class="primary" id="run">비교 실행</button>
+  <button id="sweep">칸 수 훑기 (24·32·40·48)</button>
+  <label>내 사진 <input type="file" id="file" accept="image/*"></label>
+  <span id="status"></span>
+</div>
+
+<div id="params"></div>
+<div id="out"></div>
+
+<iframe id="app" src="../pixelart_studio.html"></iframe>
+
+<script>
+/* 이 도구는 배포 대상이 아니다 (dev-tools/). 알고리즘은 전부 iframe 안의
+   실제 앱에서 가져다 쓴다 - 사본을 두면 반드시 갈라지기 때문이다. */
+const $ = id => document.getElementById(id);
+let W = null;              // iframe의 window (= 앱의 전역 스코프)
+const userImages = {};     // 사용자가 올린 사진
+
+/* ---------- 합성 테스트 이미지 ----------
+   실제 사진의 실패 모드를 통제된 형태로 재현한다. 정답을 알고 있으므로
+   "노이즈만 줄었는지" 와 "형태까지 뭉갰는지" 를 분리해서 볼 수 있다. */
+function mk(w,h,draw){
+  const c=document.createElement('canvas'); c.width=w; c.height=h;
+  draw(c.getContext('2d'),w,h); return c;
+}
+function addNoise(ctx,w,h,amp,octaves){
+  const id=ctx.getImageData(0,0,w,h), d=id.data;
+  let t=12345+0x6D2B79F5;
+  const rnd=()=>{ t=Math.imul(t^t>>>15,t|1); t^=t+Math.imul(t^t>>>7,t|61); return ((t^t>>>14)>>>0)/4294967296; };
+  const field=new Float32Array(w*h);
+  for(let o=0;o<octaves;o++){
+    const step=1<<(o+1), a=amp/(o+1);
+    const gw=Math.ceil(w/step)+2, gh=Math.ceil(h/step)+2;
+    const g=new Float32Array(gw*gh);
+    for(let i=0;i<g.length;i++) g[i]=(rnd()*2-1)*a;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+      const gx=x/step, gy=y/step, ix=gx|0, iy=gy|0, fx=gx-ix, fy=gy-iy;
+      field[y*w+x]+= g[iy*gw+ix]*(1-fx)*(1-fy) + g[iy*gw+ix+1]*fx*(1-fy)
+                   + g[(iy+1)*gw+ix]*(1-fx)*fy + g[(iy+1)*gw+ix+1]*fx*fy;
+    }
+  }
+  for(let p=0;p<w*h;p++){ const i=p*4, v=field[p];
+    d[i]+=v; d[i+1]+=v; d[i+2]+=v; }
+  ctx.putImageData(id,0,0);
+}
+
+const SYNTH = {
+  // 사진 유형: 채도 높은 털 텍스처 + 저채도 아이보리 + 얇은 검은 이목구비
+  '사자 (털 텍스처)': mk(600,600,(x,w,h)=>{
+    const g=x.createLinearGradient(0,0,0,h); g.addColorStop(0,'#eef3f7'); g.addColorStop(1,'#dfe6ee');
+    x.fillStyle=g; x.fillRect(0,0,w,h);
+    x.fillStyle='#9a5a1e'; x.beginPath(); x.arc(300,300,220,0,7); x.fill();
+    x.fillStyle='#c98b3a'; x.beginPath(); x.arc(300,300,150,0,7); x.fill();
+    x.fillStyle='#f0e2cc'; x.beginPath(); x.ellipse(300,360,80,60,0,0,7); x.fill();
+    addNoise(x,w,h,26,4);
+    x.strokeStyle='#241a12'; x.lineWidth=5;
+    x.beginPath(); x.ellipse(255,275,20,13,0,0,7); x.stroke();
+    x.beginPath(); x.ellipse(345,275,20,13,0,0,7); x.stroke();
+    x.fillStyle='#241a12'; x.beginPath(); x.ellipse(300,335,22,16,0,0,7); x.fill();
+    x.beginPath(); x.moveTo(300,351); x.lineTo(300,375); x.stroke();
+    x.beginPath(); x.arc(283,378,17,0,Math.PI); x.stroke();
+    x.beginPath(); x.arc(317,378,17,0,Math.PI); x.stroke();
+  }),
+  // 저채도 그라데이션: v1이 회색/주황/노랑으로 흩뿌리던 유형
+  '아이보리 구체': mk(600,600,(x,w,h)=>{
+    x.fillStyle='#fff'; x.fillRect(0,0,w,h);
+    const g=x.createRadialGradient(240,220,20,300,300,240);
+    g.addColorStop(0,'#fbf3e4'); g.addColorStop(0.6,'#e8d9c0'); g.addColorStop(1,'#b9a685');
+    x.fillStyle=g; x.beginPath(); x.arc(300,300,230,0,7); x.fill();
+    addNoise(x,w,h,14,3);
+  }),
+  // 회귀 검사: 깨끗한 일러스트에서 v2가 v1보다 나빠지면 안 된다
+  '사과 (깨끗한 일러스트)': mk(600,600,(x,w,h)=>{
+    x.fillStyle='#fff'; x.fillRect(0,0,w,h);
+    x.fillStyle='#e8443a'; x.beginPath(); x.arc(300,320,180,0,7); x.fill();
+    x.fillStyle='#3aa64a'; x.beginPath(); x.ellipse(390,150,70,32,-0.5,0,7); x.fill();
+    x.strokeStyle='#5b3a1a'; x.lineWidth=14; x.beginPath(); x.moveTo(300,150); x.lineTo(310,60); x.stroke();
+    x.strokeStyle='#1a1a1a'; x.lineWidth=6;
+    x.beginPath(); x.arc(300,320,180,0,7); x.stroke();
+    x.beginPath(); x.ellipse(390,150,70,32,-0.5,0,7); x.stroke();
+  }),
+  // 윤곽선 없는 풍경 사진 유형
+  '풍경 (윤곽선 없음)': mk(600,450,(x,w,h)=>{
+    const sky=x.createLinearGradient(0,0,0,200); sky.addColorStop(0,'#5aa7d8'); sky.addColorStop(1,'#b9dcf0');
+    x.fillStyle=sky; x.fillRect(0,0,w,220);
+    x.fillStyle='#4a7c3f'; x.fillRect(0,220,w,h-220);
+    x.fillStyle='#6b8f4a'; x.beginPath(); x.moveTo(0,240); x.lineTo(200,180);
+    x.lineTo(400,250); x.lineTo(600,190); x.lineTo(600,300); x.lineTo(0,300); x.fill();
+    x.fillStyle='#c8b06a'; x.beginPath(); x.ellipse(300,400,260,70,0,0,7); x.fill();
+    addNoise(x,w,h,22,4);
+  }),
+};
+
+function allImages(){ return Object.assign({}, SYNTH, userImages); }
+function refreshSelect(){
+  const keep = $('imgSel').value;
+  $('imgSel').innerHTML = Object.keys(allImages()).map(k=>`<option>${k}</option>`).join('');
+  if(keep) $('imgSel').value = keep;
+}
+
+/* ---------- PX 파라미터 편집기 ---------- */
+function buildParams(){
+  const px = W.PX;
+  $('params').innerHTML = Object.keys(px).filter(k=>k!=='enabled').map(k =>
+    `<label>${k}<input data-k="${k}" type="number" step="${Number.isInteger(px[k])?1:0.01}" value="${px[k]}"></label>`
+  ).join('');
+  $('params').oninput = e => {
+    const k = e.target.dataset.k;
+    if(k) W.PX[k] = parseFloat(e.target.value);
+  };
+}
+
+/* ---------- 측정 ----------
+   진실값은 항상 "필터를 걸기 전 원본(work.data)의 칸 평균색"이다.
+   전처리를 아무리 바꿔도 이 기준은 변하지 않으므로 지표를 속일 수 없다. */
+function truthColors(work, cols, rows){
+  const {data, sw, sh, bgMask} = work;
+  const cw=sw/cols, ch=sh/rows, out=new Array(cols*rows).fill(null);
+  for(let gy=0;gy<rows;gy++){
+    const y0=Math.floor(gy*ch), y1=Math.max(y0+1,Math.floor((gy+1)*ch));
+    for(let gx=0;gx<cols;gx++){
+      const x0=Math.floor(gx*cw), x1=Math.max(x0+1,Math.floor((gx+1)*cw));
+      let r=0,g=0,b=0,n=0;
+      for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+        const p=y*sw+x; if(bgMask[p]) continue;
+        const i=p*4; r+=data[i]; g+=data[i+1]; b+=data[i+2]; n++;
+      }
+      if(n) out[gy*cols+gx]=[r/n,g/n,b/n];
+    }
+  }
+  return out;
+}
+function measure(grid, palette, truth, edgeSet){
+  const {cols,rows,cells}=grid;
+  let iso=0, fg=0, pairs=0, diff=0, err=0, errN=0, dark=0;
+  const used=new Set();
+  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++){
+    const p=y*cols+x, v=cells[p];
+    if(x<cols-1){ pairs++; if(cells[p]!==cells[p+1]) diff++; }
+    if(y<rows-1){ pairs++; if(cells[p]!==cells[p+cols]) diff++; }
+    if(v<0) continue;
+    fg++; used.add(v); if(edgeSet.has(v)) dark++;
+    const nb=[];
+    if(x>0)nb.push(cells[p-1]); if(x<cols-1)nb.push(cells[p+1]);
+    if(y>0)nb.push(cells[p-cols]); if(y<rows-1)nb.push(cells[p+cols]);
+    if(nb.length && !nb.some(n=>n===v)) iso++;
+    const t=truth[p];
+    if(t && palette[v]){
+      const a=W.rgbToLab(...palette[v].rgb), c=W.rgbToLab(t[0],t[1],t[2]);
+      err += Math.hypot(a[0]-c[0], a[1]-c[1], a[2]-c[2]); errN++;
+    }
+  }
+  return { 고립: fg?+(100*iso/fg).toFixed(1):0,
+           전환: pairs?+(100*diff/pairs).toFixed(1):0,
+           ΔE: errN?+(err/errN).toFixed(1):0,
+           무채색: fg?+(100*dark/fg).toFixed(1):0,
+           색수: used.size };
+}
+
+/* ---------- 한 번 실행: v1 / v2 그리드와 지표 ---------- */
+function compare(imgName, cols, palMode){
+  const img = allImages()[imgName];
+  W.PX.enabled = true;                       // fdata / grad 가 만들어지도록
+  const work = W.prepareWorkingImage(img);
+
+  let palette, edgeIndices;
+  if(palMode === 'adaptive'){
+    const a = W.buildAdaptivePalette(work.fdata, work.sw, work.sh, work.bgMask, 20);
+    palette = a.list; edgeIndices = a.edgeIndices;
+  } else {
+    palette = W.PALETTE_PRINT; edgeIndices = W.PALETTE_PRINT.edgeIndices;
+  }
+  const mkClassify = () => {
+    const cache = new Map();
+    if(palMode === 'adaptive'){
+      return (r,g,b)=>{ const k=((r>>2)<<12)|((g>>2)<<6)|(b>>2); let i=cache.get(k);
+        if(i===undefined){ i = W.isHighlightPixel(r,g,b) ? -1 : W.nearestPaletteIndex(r,g,b,palette); cache.set(k,i);} return i; };
+    }
+    return (r,g,b)=>W.classifyPixel(r,g,b,palette,cache);
+  };
+
+  const t1=performance.now();
+  const g1 = W.aggregateGrid(work.data, work.sw, work.sh, work.bgMask, cols,
+                             palette.length, edgeIndices, mkClassify());
+  const t2=performance.now();
+  const g2 = W.aggregateGridV2(work, cols, mkClassify());
+  const t3=performance.now();
+
+  const truth = truthColors(work, cols, g1.rows);
+  const es = new Set(edgeIndices);
+  return { img, palette, g1, g2,
+           m1: measure(g1,palette,truth,es), m2: measure(g2,palette,truth,es),
+           ms1:+(t2-t1).toFixed(1), ms2:+(t3-t2).toFixed(1) };
+}
+
+/* ---------- 그리기 ---------- */
+function drawGrid(g, palette, cell){
+  const c=document.createElement('canvas');
+  c.width=g.cols*cell; c.height=g.rows*cell;
+  const x=c.getContext('2d');
+  x.fillStyle='#fafafa'; x.fillRect(0,0,c.width,c.height);
+  for(let gy=0;gy<g.rows;gy++)for(let gx=0;gx<g.cols;gx++){
+    const v=g.cells[gy*g.cols+gx]; if(v<0) continue;
+    x.fillStyle=palette[v].hex; x.fillRect(gx*cell,gy*cell,cell,cell);
+  }
+  c.style.cssText='border:1px solid var(--line);image-rendering:pixelated;max-width:100%';
+  return c;
+}
+// 낮을수록 좋은 지표 / 방향이 없는 지표
+const LOWER_BETTER = new Set(['고립','ΔE','무채색']);
+function metricsTable(m1, m2, ms1, ms2){
+  const keys = Object.keys(m1);
+  const row = k => {
+    const a=m1[k], b=m2[k];
+    let cls='';
+    if(LOWER_BETTER.has(k) && a!==b) cls = b<a ? 'better' : 'worse';
+    return `<tr><td>${k}</td><td>${a}</td><td class="${cls}">${b}</td></tr>`;
+  };
+  return `<table><tr><th>지표</th><th>v1</th><th>v2</th></tr>
+    ${keys.map(row).join('')}
+    <tr><td>집계 시간</td><td>${ms1}ms</td><td>${ms2}ms</td></tr></table>
+    <p style="font-size:11px;color:var(--muted);margin:0">
+      고립 = 같은 색 이웃이 하나도 없는 칸의 비율(얼룩의 직접 지표, 낮을수록 좋음) ·
+      ΔE = 배정된 색과 <b>원본</b> 칸 평균색의 Lab 거리(충실도, 낮을수록 좋음) ·
+      무채색 = 검정/회색/갈색 계열로 칠해진 칸 비율 ·
+      전환·색수는 방향이 없는 참고값</p>`;
+}
+
+function runOnce(){
+  const name=$('imgSel').value, cols=+$('cols').value, pal=$('palSel').value;
+  $('status').textContent='계산 중...';
+  setTimeout(()=>{
+    const r = compare(name, cols, pal);
+    // 원본 썸네일 + v1 + v2 세 칸이 한 줄에 들어가도록 칸 크기를 화면 폭에 맞춘다
+    const avail = (document.documentElement.clientWidth - 370) / 2;
+    const cell = Math.max(3, Math.min(10, Math.floor(avail/cols)));
+    const thumb = document.createElement('canvas');
+    thumb.width=240; thumb.height=Math.round(240*r.img.height/r.img.width);
+    thumb.getContext('2d').drawImage(r.img,0,0,thumb.width,thumb.height);
+    thumb.style.cssText='border:1px solid var(--line);max-width:100%';
+
+    $('out').innerHTML = `<h2 style="font-size:15px">${name} — ${cols}칸 — ${pal==='adaptive'?'적응형 20색':'고정 16색'}</h2>`;
+    const wrap=document.createElement('div');
+    wrap.style.cssText='display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap';
+    const col=(title,node)=>{ const d=document.createElement('div');
+      d.innerHTML=`<div style="font-weight:600;margin-bottom:6px">${title}</div>`; d.appendChild(node); return d; };
+    wrap.append(col('원본', thumb),
+                col('v1 (개선 전)', drawGrid(r.g1,r.palette,cell)),
+                col('v2 (개선 후)', drawGrid(r.g2,r.palette,cell)));
+    $('out').appendChild(wrap);
+    const t=document.createElement('div'); t.innerHTML=metricsTable(r.m1,r.m2,r.ms1,r.ms2);
+    $('out').appendChild(t);
+    $('status').textContent='';
+  },0);
+}
+
+function runSweep(){
+  const name=$('imgSel').value, pal=$('palSel').value;
+  $('status').textContent='계산 중...';
+  setTimeout(()=>{
+    let html=`<h2 style="font-size:15px">${name} — 칸 수 훑기 — ${pal==='adaptive'?'적응형 20색':'고정 16색'}</h2>`;
+    html+='<table><tr><th>칸</th><th>고립 v1</th><th>고립 v2</th><th>ΔE v1</th><th>ΔE v2</th><th>무채색 v1</th><th>무채색 v2</th><th>색 v1</th><th>색 v2</th></tr>';
+    const grids=[];
+    for(const cols of [24,32,40,48]){
+      const r=compare(name,cols,pal);
+      grids.push({cols,r});
+      const cmp=(a,b)=>b<a?'better':(b>a?'worse':'');
+      html+=`<tr><td>${cols}</td>
+        <td>${r.m1.고립}</td><td class="${cmp(r.m1.고립,r.m2.고립)}">${r.m2.고립}</td>
+        <td>${r.m1.ΔE}</td><td class="${cmp(r.m1.ΔE,r.m2.ΔE)}">${r.m2.ΔE}</td>
+        <td>${r.m1.무채색}</td><td class="${cmp(r.m1.무채색,r.m2.무채색)}">${r.m2.무채색}</td>
+        <td>${r.m1.색수}</td><td>${r.m2.색수}</td></tr>`;
+    }
+    html+='</table>';
+    $('out').innerHTML=html;
+    for(const {cols,r} of grids){
+      const cell=Math.max(3,Math.min(7,Math.floor(300/cols)));
+      const wrap=document.createElement('div');
+      wrap.style.cssText='display:flex;gap:14px;align-items:flex-start;margin:10px 0';
+      const lab=document.createElement('div'); lab.style.cssText='width:44px;font-size:12px;padding-top:4px';
+      lab.textContent=cols+'칸'; wrap.appendChild(lab);
+      wrap.append(drawGrid(r.g1,r.palette,cell), drawGrid(r.g2,r.palette,cell));
+      $('out').appendChild(wrap);
+    }
+    $('status').textContent='';
+  },0);
+}
+
+$('file').onchange = e => {
+  const f=e.target.files[0]; if(!f) return;
+  const img=new Image();
+  img.onload=()=>{
+    const c=document.createElement('canvas');
+    const s=Math.min(1,900/Math.max(img.width,img.height));
+    c.width=Math.round(img.width*s); c.height=Math.round(img.height*s);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    userImages['📷 '+f.name]=c;
+    refreshSelect(); $('imgSel').value='📷 '+f.name; runOnce();
+    URL.revokeObjectURL(img.src);
+  };
+  img.src=URL.createObjectURL(f);
+};
+$('run').onclick=runOnce;
+$('sweep').onclick=runSweep;
+
+function init(){
+  W = $('app').contentWindow;
+  if(typeof W.aggregateGridV2 !== 'function' || typeof W.PX !== 'object'){
+    $('status').textContent = 'iframe 안의 앱 함수를 읽지 못했다. http:// 로 열었는지 확인할 것.';
+    return;
+  }
+  refreshSelect(); buildParams(); runOnce();
+}
+/* iframe 준비를 기다리는 방식에 함정이 둘 있다.
+   - onload만 걸면: iframe이 이 스크립트보다 먼저 끝난 경우 영영 안 뜬다.
+   - readyState만 보면: 아직 about:blank인 최초 빈 문서도 'complete'라 헛불이 난다.
+   그래서 "앱 함수가 실제로 보이는지"를 기준으로 짧게 폴링한다. */
+(function waitForApp(tries){
+  const w = $('app').contentWindow;
+  if(w && typeof w.aggregateGridV2 === 'function' && typeof w.PX === 'object'){ init(); return; }
+  if(tries <= 0){ init(); return; }   // 마지막엔 init이 안내 문구를 띄운다
+  setTimeout(()=>waitForApp(tries-1), 50);
+})(100);
+</script>
+</body>
+</html>
