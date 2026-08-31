@@ -1210,7 +1210,15 @@ function prepareWorkingImage(img){
   }
 
   const bgMask = detectBackgroundMask(data, sw, sh);
-  return {data, sw, sh, bgMask};
+
+  // v2 전처리: 텍스처를 평탄화한 사본(fdata)과 그 위에서 잰 경계 기울기(grad).
+  // 원본 data는 그대로 남긴다 - v1 경로와 품질 측정(원본 대비 오차)에 둘 다 필요하다.
+  let fdata = data, grad = null;
+  if(PX.enabled){
+    fdata = PX.kuwaharaRadius > 0 ? kuwaharaFilter(data, sw, sh, PX.kuwaharaRadius) : data;
+    grad = computeGradientMag(fdata, sw, sh);
+  }
+  return {data, fdata, grad, sw, sh, bgMask};
 }
 
 /* 매우 밝고 색 폭이 좁은 픽셀(흰색/크림 하이라이트 등) 판정 - 고정/적응형 공용.
@@ -1223,6 +1231,288 @@ function isHighlightPixel(r,g,b){
   if(brightness > 215 && chroma < 55) return true;
   if(brightness > 230 && chroma < 75) return true;
   return false;
+}
+
+/* ============================================================
+   픽셀화 v2 — 이미지 추상화(image abstraction) 기반 파이프라인
+   ------------------------------------------------------------
+   v1의 실패 모드(docs/algorithm-v1-baseline.md 9절)를 겨냥한 재설계다.
+
+   v1: 리사이즈 -> 픽셀 하나하나 팔레트 분류 -> 칸 안에서 투표
+       사진의 텍스처(털/잔디/JPEG 노이즈)가 픽셀 분류를 흔들고, 그 흔들림이
+       그대로 칸 투표로 올라와 얼룩덜룩해진다.
+
+   v2: 리사이즈 -> Kuwahara 필터로 텍스처 평탄화(경계는 보존)
+              -> 칸마다 대표색 하나를 먼저 뽑고
+              -> 그 대표색 하나만 팔레트로 분류
+              -> 진짜 윤곽선(Sobel) 위의 어두운 구조만 되살리고
+              -> 고립 칸 정리
+
+   핵심 전환은 "분류 먼저, 집계 나중"을 "집계 먼저, 분류 나중"으로 뒤집은 것이다.
+   칸당 분류가 한 번뿐이라 노이즈가 표를 가를 수 없다.
+   ============================================================ */
+const PX = {
+  enabled: true,          // false면 v1 경로로 완전히 되돌아간다
+  kuwaharaRadius: 3,      // 작업 캔버스(최대 800px) 기준. 0이면 필터 생략
+  splitMinDist: 30,       // 칸을 두 군집으로 볼지 판단하는 색 거리 (이하면 균일한 칸)
+  edgeGradThreshold: 26,  // Sobel 기울기 크기 - 이 이상이어야 "진짜 경계"
+  edgeGradPresence: 0.18, // 칸 안에서 경계 픽셀이 차지해야 하는 최소 비율
+  edgeDarkGap: 26,        // 대표색보다 이만큼 어두워야 "되살릴 어두운 구조"
+  edgeDarkPresence: 0.12, // 그 어두운 픽셀이 차지해야 하는 최소 비율
+  cleanupPasses: 1,       // 고립 칸 정리 반복 횟수 (0이면 생략)
+  cleanupMinAgree: 3,     // 이웃 4칸 중 몇 칸이 같아야 고립 칸을 흡수할지
+};
+
+/* 같은 이미지를 v1/v2로 번갈아 보며 비교할 수 있게 하는 스위치.
+   주소 끝에 ?v1 을 붙이면 개선 전 알고리즘으로 돈다. 평소에는 아무 영향이 없다. */
+try {
+  if (/[?&]v1\b/.test(location.search)) PX.enabled = false;
+} catch (e) {}
+
+/* dev-tools/ab-lab.html이 iframe 너머에서 이 파라미터를 그대로 조정할 수 있게 열어둔다.
+   최상위 const/let 선언은 함수 선언과 달리 window에 붙지 않아서 밖에서는 보이지 않는다. */
+window.PX = PX;
+
+
+/* ---------- 적분 영상 (summed-area table) ----------
+   임의 사각영역의 합을 O(1)에 구한다. Kuwahara가 반경과 무관하게
+   일정 속도로 돌게 해주는 장치 - 반경을 키워도 느려지지 않는다. */
+function buildSAT(values, w, h){
+  const W = w+1;
+  const sat = new Float64Array(W*(h+1));
+  for(let y=0;y<h;y++){
+    let rowSum = 0;
+    const rowOff = y*w, satOff = (y+1)*W, prevOff = y*W;
+    for(let x=0;x<w;x++){
+      rowSum += values[rowOff+x];
+      sat[satOff+x+1] = sat[prevOff+x+1] + rowSum;
+    }
+  }
+  return sat;
+}
+function satSum(sat, W, x0, y0, x1, y1){ // [x0..x1] x [y0..y1] 양끝 포함
+  return sat[(y1+1)*W + (x1+1)] - sat[y0*W + (x1+1)]
+       - sat[(y1+1)*W + x0]     + sat[y0*W + x0];
+}
+
+/* ---------- Kuwahara 필터 ----------
+   각 픽셀에서 자신을 포함하는 네 사분면을 보고, 밝기 분산이 가장 작은
+   사분면의 평균색을 취한다. 경계에 걸친 픽셀은 경계를 넘지 않는 쪽 사분면이
+   항상 더 균일하므로, 경계는 흐려지지 않고 오히려 또렷해지면서 영역 내부의
+   텍스처만 평탄해진다. 사진을 일러스트처럼 만드는 고전 기법이고, 픽셀아트
+   변환 전처리에 딱 맞는 성질이다. */
+function kuwaharaFilter(data, w, h, radius){
+  const n = w*h;
+  const R=new Float64Array(n), G=new Float64Array(n), B=new Float64Array(n),
+        L=new Float64Array(n), L2=new Float64Array(n);
+  for(let p=0;p<n;p++){
+    const i=p*4, r=data[i], g=data[i+1], b=data[i+2];
+    R[p]=r; G[p]=g; B[p]=b;
+    const l = 0.299*r + 0.587*g + 0.114*b;
+    L[p]=l; L2[p]=l*l;
+  }
+  const W=w+1;
+  const satR=buildSAT(R,w,h), satG=buildSAT(G,w,h), satB=buildSAT(B,w,h),
+        satL=buildSAT(L,w,h), satL2=buildSAT(L2,w,h);
+
+  const out = new Uint8ClampedArray(data.length);
+  for(let y=0;y<h;y++){
+    const yLo = Math.max(0, y-radius), yHi = Math.min(h-1, y+radius);
+    for(let x=0;x<w;x++){
+      const xLo = Math.max(0, x-radius), xHi = Math.min(w-1, x+radius);
+      let bestVar=Infinity, bR=0, bG=0, bB=0;
+      for(let q=0;q<4;q++){
+        const x0 = (q&1) ? x : xLo, x1 = (q&1) ? xHi : x;
+        const y0 = (q&2) ? y : yLo, y1 = (q&2) ? yHi : y;
+        const cnt = (x1-x0+1)*(y1-y0+1);
+        const mean = satSum(satL,W,x0,y0,x1,y1)/cnt;
+        const variance = satSum(satL2,W,x0,y0,x1,y1)/cnt - mean*mean;
+        if(variance < bestVar){
+          bestVar = variance;
+          bR = satSum(satR,W,x0,y0,x1,y1)/cnt;
+          bG = satSum(satG,W,x0,y0,x1,y1)/cnt;
+          bB = satSum(satB,W,x0,y0,x1,y1)/cnt;
+        }
+      }
+      const o=(y*w+x)*4;
+      out[o]=bR; out[o+1]=bG; out[o+2]=bB; out[o+3]=data[o+3];
+    }
+  }
+  return out;
+}
+
+/* ---------- Sobel 기울기 크기 ----------
+   v1의 "어두운 픽셀이 12%면 칸 전체를 어둡게" 규칙을 대체하기 위한 근거다.
+   그 규칙은 그림자와 음영까지 외곽선으로 오인해서 사진을 새까맣게 만들었다.
+   여기서는 "실제로 색이 급격히 꺾이는 자리"만 경계로 인정한다. Kuwahara를
+   통과한 뒤의 이미지에서 재기 때문에 텍스처가 만드는 기울기는 이미 사라진 상태다. */
+function computeGradientMag(data, w, h){
+  const n = w*h;
+  const lum = new Float32Array(n);
+  for(let p=0;p<n;p++){
+    const i=p*4;
+    lum[p] = 0.299*data[i] + 0.587*data[i+1] + 0.114*data[i+2];
+  }
+  const mag = new Float32Array(n);
+  for(let y=1;y<h-1;y++){
+    for(let x=1;x<w-1;x++){
+      const p=y*w+x;
+      const gx = -lum[p-w-1] - 2*lum[p-1] - lum[p+w-1]
+                 +lum[p-w+1] + 2*lum[p+1] + lum[p+w+1];
+      const gy = -lum[p-w-1] - 2*lum[p-w] - lum[p-w+1]
+                 +lum[p+w-1] + 2*lum[p+w] + lum[p+w+1];
+      mag[p] = Math.sqrt(gx*gx + gy*gy) / 4; // 대략 0~255 범위로 맞춤
+    }
+  }
+  return mag;
+}
+
+/* ---------- 칸 대표색: 지배 군집 ----------
+   단순 평균은 경계에 걸친 칸에서 양쪽 어디에도 없는 중간색을 만든다
+   (검은 윤곽선 + 노란 몸통 -> 올리브색). 그래서 칸 안 픽셀을 두 군집으로
+   나누고 넓은 쪽의 평균을 쓴다. 사람이 그 칸을 볼 때 인식하는 색과 같다.
+   칸이 애초에 균일하면 분할하지 않고 평균을 그대로 쓴다. */
+const _cR = new Float64Array(65536), _cG = new Float64Array(65536), _cB = new Float64Array(65536);
+function dominantColor(count, splitMinDist){
+  if(count <= 0) return null;
+  let mr=0, mg=0, mb=0;
+  for(let i=0;i<count;i++){ mr+=_cR[i]; mg+=_cG[i]; mb+=_cB[i]; }
+  mr/=count; mg/=count; mb/=count;
+  if(count < 4) return [mr,mg,mb];
+
+  // 평균에서 가장 먼 픽셀을 씨앗 A로 (경계 칸이라면 소수쪽 극단이 잡힌다)
+  let ai=-1, ad=-1;
+  for(let i=0;i<count;i++){
+    const d=(_cR[i]-mr)**2 + (_cG[i]-mg)**2 + (_cB[i]-mb)**2;
+    if(d>ad){ ad=d; ai=i; }
+  }
+  if(Math.sqrt(ad) < splitMinDist) return [mr,mg,mb]; // 균일한 칸
+
+  // 씨앗 A에서 가장 먼 픽셀을 씨앗 B로 (반대쪽 극단)
+  let bi=-1, bd=-1;
+  for(let i=0;i<count;i++){
+    const d=(_cR[i]-_cR[ai])**2 + (_cG[i]-_cG[ai])**2 + (_cB[i]-_cB[ai])**2;
+    if(d>bd){ bd=d; bi=i; }
+  }
+  let ar=_cR[ai], ag=_cG[ai], ab=_cB[ai];
+  let br=_cR[bi], bg=_cG[bi], bb=_cB[bi];
+
+  let na=0, nb=0;
+  for(let iter=0; iter<4; iter++){
+    let sar=0,sag=0,sab=0, sbr=0,sbg=0,sbb=0;
+    na=0; nb=0;
+    for(let i=0;i<count;i++){
+      const r=_cR[i], g=_cG[i], b=_cB[i];
+      const da=(r-ar)**2+(g-ag)**2+(b-ab)**2;
+      const db=(r-br)**2+(g-bg)**2+(b-bb)**2;
+      if(da<=db){ sar+=r; sag+=g; sab+=b; na++; }
+      else      { sbr+=r; sbg+=g; sbb+=b; nb++; }
+    }
+    if(na===0 || nb===0) return [mr,mg,mb]; // 사실상 한 덩어리
+    ar=sar/na; ag=sag/na; ab=sab/na;
+    br=sbr/nb; bg=sbg/nb; bb=sbb/nb;
+  }
+  return na >= nb ? [ar,ag,ab] : [br,bg,bb];
+}
+
+/* ---------- 고립 칸 정리 ----------
+   이웃 네 칸이 전부 자기와 다르고 그중 3칸 이상이 서로 같으면 그 색으로 흡수한다.
+   혼자 튀어나온 점 하나(=얼룩의 정체)만 겨냥하고, 눈·코처럼 이웃과 이어진
+   작은 디테일은 같은 색 이웃이 하나라도 있으면 건드리지 않는다. */
+function cleanupGrid(grid, passes, minAgree){
+  const {cols, rows} = grid;
+  let cells = grid.cells;
+  for(let pass=0; pass<passes; pass++){
+    const next = cells.slice();
+    let changed = 0;
+    for(let y=0;y<rows;y++){
+      for(let x=0;x<cols;x++){
+        const p = y*cols+x;
+        const v = cells[p];
+        const nb = [];
+        if(x>0) nb.push(cells[p-1]);
+        if(x<cols-1) nb.push(cells[p+1]);
+        if(y>0) nb.push(cells[p-cols]);
+        if(y<rows-1) nb.push(cells[p+cols]);
+        if(nb.length < minAgree) continue;
+        if(nb.some(n => n === v)) continue; // 같은 색 이웃이 하나라도 있으면 고립이 아니다
+        let best=null, bestCount=0;
+        for(const n of nb){
+          let c=0;
+          for(const m of nb) if(m===n) c++;
+          if(c>bestCount){ bestCount=c; best=n; }
+        }
+        if(bestCount >= minAgree){ next[p]=best; changed++; }
+      }
+    }
+    cells = next;
+    if(!changed) break;
+  }
+  const usedIndices = new Set();
+  for(const c of cells) if(c>=0) usedIndices.add(c);
+  return {cols, rows, cells, usedIndices};
+}
+
+/* ---------- v2 칸 집계 ----------
+   v1의 aggregateGrid()를 대체한다. 호출부에서 PX.enabled 하나로 갈아끼울 수 있게
+   반환 형태({cols, rows, cells, usedIndices})를 그대로 맞춰뒀다. */
+function aggregateGridV2(work, cols, classifyFn){
+  const {fdata, sw, sh, bgMask, grad} = work;
+  let rows = Math.max(1, Math.round(cols * sh / sw));
+  rows = Math.min(60, Math.max(10, rows)); // v1과 동일한 A4 기준 상하한
+  const cellW = sw/cols, cellH = sh/rows;
+  const cells = new Array(cols*rows).fill(-1);
+  const usedIndices = new Set();
+
+  for(let gy=0; gy<rows; gy++){
+    const y0 = Math.floor(gy*cellH), y1 = Math.max(y0+1, Math.floor((gy+1)*cellH));
+    for(let gx=0; gx<cols; gx++){
+      const x0 = Math.floor(gx*cellW), x1 = Math.max(x0+1, Math.floor((gx+1)*cellW));
+
+      let count=0, bgCount=0, total=0, gradHits=0;
+      for(let y=y0;y<y1;y++){
+        for(let x=x0;x<x1;x++){
+          const p = y*sw+x;
+          total++;
+          if(grad[p] >= PX.edgeGradThreshold) gradHits++;
+          if(bgMask[p]){ bgCount++; continue; }
+          const i4=p*4, r=fdata[i4], g=fdata[i4+1], b=fdata[i4+2];
+          if(isHighlightPixel(r,g,b)){ bgCount++; continue; }
+          if(count < _cR.length){ _cR[count]=r; _cG[count]=g; _cB[count]=b; count++; }
+        }
+      }
+
+      let cellIdx = -1;
+      if(bgCount/total < 0.82 && count > 0){
+        const rep = dominantColor(count, PX.splitMinDist);
+        const repLum = 0.299*rep[0] + 0.587*rep[1] + 0.114*rep[2];
+
+        // 진짜 경계 위에 있으면서 대표색보다 확실히 어두운 구조가 있으면 그 색으로
+        // 칸을 대표시킨다. 얇은 윤곽선·눈매·입이 다수결에 밀려 사라지는 것을 막는
+        // 장치다. v1의 12% 규칙과 달리 "기울기가 크다"는 조건이 함께 걸려 있어서
+        // 넓고 완만한 그림자에는 발동하지 않는다.
+        let darkN=0, dr=0, dg=0, db=0;
+        const cut = repLum - PX.edgeDarkGap;
+        for(let i=0;i<count;i++){
+          const l = 0.299*_cR[i] + 0.587*_cG[i] + 0.114*_cB[i];
+          if(l < cut){ dr+=_cR[i]; dg+=_cG[i]; db+=_cB[i]; darkN++; }
+        }
+        const useDark = (gradHits/total) >= PX.edgeGradPresence
+                     && (darkN/count)    >= PX.edgeDarkPresence;
+        if(useDark){
+          cellIdx = classifyFn(Math.round(dr/darkN), Math.round(dg/darkN), Math.round(db/darkN));
+        } else {
+          cellIdx = classifyFn(Math.round(rep[0]), Math.round(rep[1]), Math.round(rep[2]));
+        }
+      }
+      cells[gy*cols+gx] = cellIdx;
+      if(cellIdx>=0) usedIndices.add(cellIdx);
+    }
+  }
+
+  let grid = {cols, rows, cells, usedIndices};
+  if(PX.cleanupPasses > 0) grid = cleanupGrid(grid, PX.cleanupPasses, PX.cleanupMinAgree);
+  return grid;
 }
 
 /* 픽셀 단위 classifyFn 결과를 칸 단위로 집계 - 고정/적응형 팔레트 공용 로직 */
@@ -1295,7 +1585,7 @@ function getAdaptivePaletteCached(img, work, maxColors){
   if(cachedAdaptivePalette && cachedAdaptivePalette.img === img && cachedAdaptivePalette.maxColors === maxColors){
     return cachedAdaptivePalette.result;
   }
-  const result = buildAdaptivePalette(work.data, work.sw, work.sh, work.bgMask, maxColors);
+  const result = buildAdaptivePalette(work.fdata || work.data, work.sw, work.sh, work.bgMask, maxColors);
   cachedAdaptivePalette = {img, maxColors, result};
   return result;
 }
@@ -1347,9 +1637,12 @@ function cropToContentForPrint(grid, padding, maxAspect){
 }
 
 function processImage(img, cols, palette, cache){
-  const {data, sw, sh, bgMask} = getWorkingImageCached(img);
+  const work = getWorkingImageCached(img);
+  const {data, sw, sh, bgMask} = work;
   const classifyFn = (r,g,b) => classifyPixel(r,g,b,palette,cache);
-  const grid = aggregateGrid(data, sw, sh, bgMask, cols, palette.length, palette.edgeIndices, classifyFn);
+  const grid = PX.enabled
+    ? aggregateGridV2(work, cols, classifyFn)
+    : aggregateGrid(data, sw, sh, bgMask, cols, palette.length, palette.edgeIndices, classifyFn);
   return cropToContentForPrint(grid, PRINT_CROP_PADDING, PRINT_CROP_MAX_ASPECT);
 }
 
@@ -1455,8 +1748,9 @@ function cropToContent(grid){
 }
 
 function buildAdaptiveGrid(img, cols, maxColors){
-  const {data, sw, sh, bgMask} = getWorkingImageCached(img);
-  const {list: palette, edgeIndices} = getAdaptivePaletteCached(img, {data, sw, sh, bgMask}, maxColors);
+  const work = getWorkingImageCached(img);
+  const {data, sw, sh, bgMask} = work;
+  const {list: palette, edgeIndices} = getAdaptivePaletteCached(img, work, maxColors);
 
   if(palette.length === 0){
     let rows = Math.max(1, Math.round(cols * sh / sw));
@@ -1476,7 +1770,9 @@ function buildAdaptiveGrid(img, cols, maxColors){
   }
 
   const grid = cropToContent(
-    aggregateGrid(data, sw, sh, bgMask, cols, palette.length, edgeIndices, classifyAdaptive)
+    PX.enabled
+      ? aggregateGridV2(work, cols, classifyAdaptive)
+      : aggregateGrid(data, sw, sh, bgMask, cols, palette.length, edgeIndices, classifyAdaptive)
   );
   grid.palette = palette;
   return grid;
